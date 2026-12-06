@@ -270,7 +270,7 @@ impl<'de> Deserializer<'de> {
             ));
         } else if self.parser.consume_str("..") {
             if !self.parser.check_any_number_start() {
-                return visitor.visit_map(RangeFromMapAccess::new(
+                return visitor.visit_map(RangeMapAccess::start_only(
                     number,
                     self.parser.exts,
                     self.recursion_limit,
@@ -424,7 +424,7 @@ impl<'de, 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
                 if self.parser.check_str("..=") {
                     self.parser.consume_str("..=");
                     let end = self.parser.any_number()?;
-                    return visitor.visit_map(RangeToMapAccess::new(
+                    return visitor.visit_map(RangeMapAccess::end_only(
                         end,
                         "end",
                         self.parser.exts,
@@ -435,7 +435,7 @@ impl<'de, 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
                 if self.parser.consume_str("..") {
                     if self.parser.check_any_number_start() {
                         let end = self.parser.any_number()?;
-                        return visitor.visit_map(RangeToMapAccess::new(
+                        return visitor.visit_map(RangeMapAccess::end_only(
                             end,
                             "end",
                             self.parser.exts,
@@ -882,7 +882,7 @@ impl<'de, 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
             } else if !self.parser.consume_str("..") {
                 return Err(Error::ExpectedRangeSyntax);
             }
-            return visitor.visit_map(RangeFromMapAccess::new(
+            return visitor.visit_map(RangeMapAccess::start_only(
                 start,
                 self.parser.exts,
                 self.recursion_limit,
@@ -900,7 +900,7 @@ impl<'de, 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
             }
             self.parser.consume_str("..");
             let end = self.parser.any_number()?;
-            return visitor.visit_map(RangeToMapAccess::new(
+            return visitor.visit_map(RangeMapAccess::end_only(
                 end,
                 "end",
                 self.parser.exts,
@@ -920,7 +920,7 @@ impl<'de, 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
                 )));
             }
             let end = self.parser.any_number()?;
-            return visitor.visit_map(RangeToMapAccess::new(
+            return visitor.visit_map(RangeMapAccess::end_only(
                 end,
                 fields[0],
                 self.parser.exts,
@@ -1034,24 +1034,31 @@ impl<'a, 'de> CommaSeparated<'a, 'de> {
     }
 }
 
-enum RangeMapState {
-    StartKey,
-    StartValue,
-    EndKey,
-    EndValue,
-    Done,
-}
-
+/// The one `MapAccess` of every compact range form: `a..b` / `a..=b` (two entries, `start` and
+/// the end field), `a..` (only `start`), `..b` / `..=b` (only the end field).
+///
+/// Upstream has three types here (`RangeMapAccess`, `RangeFromMapAccess`, `RangeToMapAccess`).
+/// `deserialize_struct` and `deserialize_any` are generic over the visitor and pass each of them
+/// to `visitor.visit_map`, so EVERY struct visitor deserialized from RON gets `visit_map`
+/// monomorphised four times (with `CommaSeparated`) instead of twice. One type keeps the
+/// behaviour, including the error and repeated-call edge cases of each former type (comments
+/// below).
 struct RangeMapAccess {
-    start: crate::value::Number,
-    end: crate::value::Number,
-    state: RangeMapState,
-    end_key: &'static str,
+    /// `(key, value)` in visiting order. A one-entry range repeats its entry in slot 1 (unused).
+    entries: [(&'static str, crate::value::Number); 2],
+    /// 2 for `a..b` / `a..=b`, 1 for the one-sided forms.
+    len: usize,
+    /// Entries whose value has been handed out.
+    pos: usize,
+    /// The key of entry `pos` has been handed out, its value not yet. Tracked only for
+    /// `len == 2`: the former one-entry types did not distinguish key and value states.
+    key_given: bool,
     exts: Extensions,
     recursion_limit: Option<usize>,
 }
 
 impl RangeMapAccess {
+    /// `a..b` / `a..=b`.
     fn new(
         start: crate::value::Number,
         end: crate::value::Number,
@@ -1060,10 +1067,43 @@ impl RangeMapAccess {
         recursion_limit: Option<usize>,
     ) -> Self {
         RangeMapAccess {
-            start,
-            end,
-            state: RangeMapState::StartKey,
-            end_key,
+            entries: [("start", start), (end_key, end)],
+            len: 2,
+            pos: 0,
+            key_given: false,
+            exts,
+            recursion_limit,
+        }
+    }
+
+    /// `a..` (former `RangeFromMapAccess`).
+    fn start_only(
+        start: crate::value::Number,
+        exts: Extensions,
+        recursion_limit: Option<usize>,
+    ) -> Self {
+        RangeMapAccess {
+            entries: [("start", start); 2],
+            len: 1,
+            pos: 0,
+            key_given: false,
+            exts,
+            recursion_limit,
+        }
+    }
+
+    /// `..b` / `..=b` (former `RangeToMapAccess`).
+    fn end_only(
+        end: crate::value::Number,
+        end_key: &'static str,
+        exts: Extensions,
+        recursion_limit: Option<usize>,
+    ) -> Self {
+        RangeMapAccess {
+            entries: [(end_key, end); 2],
+            len: 1,
+            pos: 0,
+            key_given: false,
             exts,
             recursion_limit,
         }
@@ -1074,138 +1114,36 @@ impl<'de> de::MapAccess<'de> for RangeMapAccess {
     type Error = Error;
 
     fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        match self.state {
-            RangeMapState::StartKey => {
-                self.state = RangeMapState::StartValue;
-                seed.deserialize(de::value::StrDeserializer::<Error>::new("start"))
-                    .map(Some)
-            }
-            RangeMapState::EndKey => {
-                self.state = RangeMapState::EndValue;
-                seed.deserialize(de::value::StrDeserializer::<Error>::new(self.end_key))
-                    .map(Some)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        match self.state {
-            RangeMapState::StartValue => {
-                self.state = RangeMapState::EndKey;
-                seed.deserialize(NumberDeserializer {
-                    number: self.start,
-                    extensions: self.exts,
-                    recursion_limit: self.recursion_limit,
-                })
-            }
-            RangeMapState::EndValue => {
-                self.state = RangeMapState::Done;
-                seed.deserialize(NumberDeserializer {
-                    number: self.end,
-                    extensions: self.exts,
-                    recursion_limit: self.recursion_limit,
-                })
-            }
-            _ => Err(Error::ExpectedDifferentLength {
-                expected: String::from("map of length 2"),
-                found: 3,
-            }),
-        }
-    }
-}
-
-struct RangeFromMapAccess {
-    start: crate::value::Number,
-    done: bool,
-    exts: Extensions,
-    recursion_limit: Option<usize>,
-}
-
-impl RangeFromMapAccess {
-    fn new(start: crate::value::Number, exts: Extensions, recursion_limit: Option<usize>) -> Self {
-        RangeFromMapAccess {
-            start,
-            done: false,
-            exts,
-            recursion_limit,
-        }
-    }
-}
-
-impl<'de> de::MapAccess<'de> for RangeFromMapAccess {
-    type Error = Error;
-
-    fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        if self.done {
+        // Two entries: a second key before the value is `None` (former `RangeMapState::*Value`).
+        // One entry: the key repeats until its value is taken (former `done == false`).
+        if self.pos >= self.len || (self.len == 2 && self.key_given) {
             return Ok(None);
         }
-        seed.deserialize(de::value::StrDeserializer::<Error>::new("start"))
-            .map(Some)
+        self.key_given = true;
+        seed.deserialize(de::value::StrDeserializer::<Error>::new(
+            self.entries[self.pos].0,
+        ))
+        .map(Some)
     }
 
     fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        if self.done {
+        // Two entries: a value without its key is an error (former `StartKey`/`EndKey`/`Done`).
+        // One entry: the value is given once, with or without the key.
+        if self.pos >= self.len || (self.len == 2 && !self.key_given) {
             return Err(Error::ExpectedDifferentLength {
-                expected: String::from("map of length 1"),
-                found: 2,
+                expected: String::from(if self.len == 2 {
+                    "map of length 2"
+                } else {
+                    "map of length 1"
+                }),
+                found: self.len + 1,
             });
         }
-        self.done = true;
+        let number = self.entries[self.pos].1;
+        self.pos += 1;
+        self.key_given = false;
         seed.deserialize(NumberDeserializer {
-            number: self.start,
-            extensions: self.exts,
-            recursion_limit: self.recursion_limit,
-        })
-    }
-}
-
-struct RangeToMapAccess {
-    end: crate::value::Number,
-    end_key: &'static str,
-    done: bool,
-    exts: Extensions,
-    recursion_limit: Option<usize>,
-}
-
-impl RangeToMapAccess {
-    fn new(
-        end: crate::value::Number,
-        end_key: &'static str,
-        exts: Extensions,
-        recursion_limit: Option<usize>,
-    ) -> Self {
-        RangeToMapAccess {
-            end,
-            end_key,
-            done: false,
-            exts,
-            recursion_limit,
-        }
-    }
-}
-
-impl<'de> de::MapAccess<'de> for RangeToMapAccess {
-    type Error = Error;
-
-    fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        if self.done {
-            return Ok(None);
-        }
-        seed.deserialize(de::value::StrDeserializer::<Error>::new(self.end_key))
-            .map(Some)
-    }
-
-    fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        if self.done {
-            return Err(Error::ExpectedDifferentLength {
-                expected: String::from("map of length 1"),
-                found: 2,
-            });
-        }
-        self.done = true;
-        seed.deserialize(NumberDeserializer {
-            number: self.end,
+            number,
             extensions: self.exts,
             recursion_limit: self.recursion_limit,
         })

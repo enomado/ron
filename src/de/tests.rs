@@ -820,3 +820,61 @@ fn boolean_struct_name() {
         }),
     );
 }
+
+/// One `RangeMapAccess` serves all compact range forms; pin the repeated-call and error edge
+/// cases of the former three types (`RangeMapAccess`, `RangeFromMapAccess`, `RangeToMapAccess`).
+#[test]
+fn range_map_access_edge_cases() {
+    use core::marker::PhantomData;
+
+    use serde::de::MapAccess;
+
+    use super::RangeMapAccess;
+    use crate::{extensions::Extensions, value::Number};
+
+    fn key(access: &mut RangeMapAccess) -> Option<String> {
+        access.next_key_seed(PhantomData::<String>).unwrap()
+    }
+    fn value(access: &mut RangeMapAccess) -> Result<u8, Error> {
+        access.next_value_seed(PhantomData::<u8>)
+    }
+    let length_error = |expected: &str, found| Error::ExpectedDifferentLength {
+        expected: String::from(expected),
+        found,
+    };
+
+    // `a..b`: strict key/value alternation, then exhausted.
+    let mut two = RangeMapAccess::new(
+        Number::U8(1),
+        Number::U8(2),
+        "end",
+        Extensions::empty(),
+        None,
+    );
+    assert_eq!(value(&mut two), Err(length_error("map of length 2", 3)));
+    assert_eq!(key(&mut two).as_deref(), Some("start"));
+    assert_eq!(key(&mut two), None);
+    assert_eq!(value(&mut two), Ok(1));
+    assert_eq!(value(&mut two), Err(length_error("map of length 2", 3)));
+    assert_eq!(key(&mut two).as_deref(), Some("end"));
+    assert_eq!(value(&mut two), Ok(2));
+    assert_eq!(key(&mut two), None);
+    assert_eq!(value(&mut two), Err(length_error("map of length 2", 3)));
+
+    // `a..`: the key repeats until the value is taken; the value needs no key.
+    let mut from = RangeMapAccess::start_only(Number::U8(3), Extensions::empty(), None);
+    assert_eq!(key(&mut from).as_deref(), Some("start"));
+    assert_eq!(key(&mut from).as_deref(), Some("start"));
+    assert_eq!(value(&mut from), Ok(3));
+    assert_eq!(key(&mut from), None);
+    assert_eq!(value(&mut from), Err(length_error("map of length 1", 2)));
+
+    // `..=b` with the legacy field name: value first, then exhausted.
+    let mut to = RangeMapAccess::end_only(Number::U8(4), "last", Extensions::empty(), None);
+    assert_eq!(value(&mut to), Ok(4));
+    assert_eq!(key(&mut to), None);
+    assert_eq!(value(&mut to), Err(length_error("map of length 1", 2)));
+    let mut to = RangeMapAccess::end_only(Number::U8(5), "end", Extensions::empty(), None);
+    assert_eq!(key(&mut to).as_deref(), Some("end"));
+    assert_eq!(value(&mut to), Ok(5));
+}
